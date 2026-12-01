@@ -6,7 +6,7 @@ use crossterm::{
         KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute, queue,
-    style::{Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
+    style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use std::{
@@ -16,6 +16,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+const TAB_WIDTH: usize = 4;
 
 struct CleanUp;
 
@@ -44,6 +46,7 @@ struct Tab {
     scroll_col: usize,
     modified: bool,
     read_only: bool,
+    is_welcome: bool,
 }
 
 impl Tab {
@@ -53,6 +56,7 @@ impl Tab {
             path: None,
             lines: vec![
                 String::from("Welcome to wen!"),
+                String::from("GitHub: https://github.com/usegentoo/wen"),
                 String::from(""),
                 String::from("Mouse & Selection Controls:"),
                 String::from("  - Click and drag with the mouse to highlight text"),
@@ -64,8 +68,8 @@ impl Tab {
                 String::from("  - Scroll mouse wheel over the editor OR the right file menu"),
                 String::from(""),
                 String::from("Keyboard Shortcuts:"),
-                String::from("  Ctrl+S : Save file      Ctrl+N : New tab      Ctrl+W : Close tab"),
-                String::from("  Ctrl+B : Toggle menu    Ctrl+H : Dotfiles     Ctrl+Q : Quit"),
+                String::from("  Ctrl+S : Save file      Ctrl+T : New tab      Ctrl+W : Close tab"),
+                String::from("  Ctrl+B : Toggle menu    Ctrl+H : Hidden       Ctrl+Q : Quit"),
             ],
             cursor_row: 0,
             cursor_col: 0,
@@ -74,6 +78,7 @@ impl Tab {
             scroll_col: 0,
             modified: false,
             read_only: false,
+            is_welcome: true,
         }
     }
 
@@ -89,6 +94,7 @@ impl Tab {
             scroll_col: 0,
             modified: false,
             read_only: false,
+            is_welcome: false,
         }
     }
 
@@ -116,6 +122,7 @@ impl Tab {
                     scroll_col: 0,
                     modified: false,
                     read_only: false,
+                    is_welcome: false,
                 })
             }
             Err(err) => {
@@ -143,9 +150,14 @@ impl Tab {
                     scroll_col: 0,
                     modified: false,
                     read_only: true,
+                    is_welcome: false,
                 })
             }
         }
+    }
+
+    fn needs_save_prompt(&self) -> bool {
+        self.modified && !self.read_only && !self.is_welcome
     }
 
     fn cursor_pos(&self) -> Pos {
@@ -272,11 +284,12 @@ impl Tab {
             }
         }
 
+        let cursor_vcol = logical_to_visual_col(&self.lines[self.cursor_row], self.cursor_col);
         if view_cols > 0 {
-            if self.cursor_col < self.scroll_col {
-                self.scroll_col = self.cursor_col;
-            } else if self.cursor_col >= self.scroll_col + view_cols {
-                self.scroll_col = self.cursor_col + 1 - view_cols;
+            if cursor_vcol < self.scroll_col {
+                self.scroll_col = cursor_vcol;
+            } else if cursor_vcol >= self.scroll_col + view_cols {
+                self.scroll_col = cursor_vcol + 1 - view_cols;
             }
         }
     }
@@ -299,10 +312,25 @@ enum TabAction {
     ToggleSidebar,
 }
 
+#[derive(Clone, Copy)]
+enum ConfirmAction {
+    CloseTab(usize),
+    Quit,
+}
+
+#[derive(Clone, Copy)]
+enum ConfirmChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
 struct App {
     tabs: Vec<Tab>,
     active_tab: usize,
     tab_hitboxes: Vec<(u16, u16, TabAction)>,
+    confirm_action: Option<ConfirmAction>,
+    modal_hitboxes: Vec<(u16, u16, u16, ConfirmChoice)>,
     home_dir: PathBuf,
     work_dir: PathBuf,
     use_home: bool,
@@ -312,6 +340,7 @@ struct App {
     tree_scroll: usize,
     show_sidebar: bool,
     is_selecting: bool,
+    use_color: bool,
     clipboard: Option<Clipboard>,
     internal_clipboard: String,
     untitled_counter: usize,
@@ -324,11 +353,14 @@ impl App {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         let work_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let use_color = env::var("NO_COLOR").map(|v| v.is_empty()).unwrap_or(true);
 
         let mut app = Self {
             tabs: vec![Tab::welcome()],
             active_tab: 0,
             tab_hitboxes: Vec::new(),
+            confirm_action: None,
+            modal_hitboxes: Vec::new(),
             home_dir,
             work_dir,
             use_home: true,
@@ -338,10 +370,11 @@ impl App {
             tree_scroll: 0,
             show_sidebar: true,
             is_selecting: false,
+            use_color,
             clipboard: Clipboard::new().ok(),
             internal_clipboard: String::new(),
             untitled_counter: 1,
-            status: String::from("Drag mouse to highlight | Ctrl+C Copy | Ctrl+V Paste | Ctrl+A Copy All"),
+            status: String::from("Ctrl+T New Tab | Ctrl+C Copy | Ctrl+V Paste | Ctrl+A All"),
         };
         app.rebuild_tree();
         app
@@ -453,25 +486,99 @@ impl App {
         }
     }
 
-    fn close_tab(&mut self, idx: usize) {
+    fn request_close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[idx].needs_save_prompt() {
+            self.active_tab = idx;
+            self.confirm_action = Some(ConfirmAction::CloseTab(idx));
+            self.status = format!(
+                "Save changes to \"{}\"? Progress may be lost! [Y] Save [N] Discard [Esc] Cancel",
+                self.tabs[idx].title
+            );
+        } else {
+            self.force_close_tab(idx);
+        }
+    }
+
+    fn force_close_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
-            self.tabs.push(Tab::blank(self.untitled_counter));
-            self.untitled_counter += 1;
+            self.tabs.push(Tab::welcome());
             self.active_tab = 0;
+            self.status = String::from("Welcome back to wen!");
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
     }
 
-    fn save_active_tab(&mut self) {
-        let tab = &mut self.tabs[self.active_tab];
+    fn request_quit(&mut self) -> bool {
+        if let Some(first_dirty) = self.tabs.iter().position(|t| t.needs_save_prompt()) {
+            self.active_tab = first_dirty;
+            self.confirm_action = Some(ConfirmAction::Quit);
+            let dirty_count = self.tabs.iter().filter(|t| t.needs_save_prompt()).count();
+            if dirty_count == 1 {
+                self.status = format!(
+                    "Save changes to \"{}\"? Progress may be lost! [Y] Save [N] Discard [Esc] Cancel",
+                    self.tabs[first_dirty].title
+                );
+            } else {
+                self.status = format!(
+                    "Save changes to {} unsaved tabs? Progress may be lost! [Y] Save [N] Discard [Esc] Cancel",
+                    dirty_count
+                );
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn resolve_confirm(&mut self, choice: ConfirmChoice) -> bool {
+        let Some(action) = self.confirm_action.take() else {
+            return true;
+        };
+
+        match (action, choice) {
+            (_, ConfirmChoice::Cancel) => {
+                self.status = String::from("Cancelled");
+                true
+            }
+            (ConfirmAction::CloseTab(idx), ConfirmChoice::Save) => {
+                if self.save_tab(idx) {
+                    self.force_close_tab(idx);
+                }
+                true
+            }
+            (ConfirmAction::CloseTab(idx), ConfirmChoice::Discard) => {
+                self.force_close_tab(idx);
+                true
+            }
+            (ConfirmAction::Quit, ConfirmChoice::Save) => {
+                for i in 0..self.tabs.len() {
+                    if self.tabs[i].needs_save_prompt() && !self.save_tab(i) {
+                        self.active_tab = i;
+                        return true;
+                    }
+                }
+                false
+            }
+            (ConfirmAction::Quit, ConfirmChoice::Discard) => false,
+        }
+    }
+
+    fn save_tab(&mut self, idx: usize) -> bool {
+        if idx >= self.tabs.len() {
+            return false;
+        }
+        let tab = &mut self.tabs[idx];
         if tab.read_only {
             self.status = String::from("File is read-only");
-            return;
+            return false;
         }
         let target = tab
             .path
@@ -482,13 +589,20 @@ impl App {
             Ok(()) => {
                 tab.path = Some(target.clone());
                 tab.modified = false;
+                tab.is_welcome = false;
                 self.status = format!("Saved {}", target.display());
                 self.rebuild_tree();
+                true
             }
             Err(e) => {
                 self.status = format!("Save failed: {}", e);
+                false
             }
         }
+    }
+
+    fn save_active_tab(&mut self) {
+        self.save_tab(self.active_tab);
     }
 
     fn layout(&self, cols: u16, rows: u16) -> (u16, u16, usize, usize) {
@@ -510,9 +624,8 @@ impl App {
 
         let target_row =
             (tab.scroll_row + (clamped_row as usize - 1)).min(tab.lines.len().saturating_sub(1));
-        let clicked_text_col = (clamped_col as usize).saturating_sub(5);
-        let target_col =
-            (tab.scroll_col + clicked_text_col).min(tab.lines[target_row].chars().count());
+        let clicked_vcol = tab.scroll_col + (clamped_col as usize).saturating_sub(5);
+        let target_col = visual_to_logical_col(&tab.lines[target_row], clicked_vcol);
         Pos {
             row: target_row,
             col: target_col,
@@ -530,26 +643,42 @@ impl App {
             self.tabs[self.active_tab].ensure_cursor_visible(body_rows, text_cols);
         }
 
-        queue!(stdout, Hide, MoveTo(0, 0))?;
+        queue!(stdout, Hide, MoveTo(0, 0), ResetColor, SetAttribute(Attribute::Reset))?;
 
         // 1. Top Tab Bar (Row 0)
         self.tab_hitboxes.clear();
         queue!(
             stdout,
-            SetBackgroundColor(Color::DarkGrey),
-            SetForegroundColor(Color::White),
-            Clear(ClearType::CurrentLine)
+            SetAttribute(Attribute::Reverse),
+            Print(" ".repeat(cols as usize)),
+            MoveTo(0, 0)
         )?;
 
         let mut col_cursor: u16 = 0;
-        let max_tab_bar = cols.saturating_sub(11);
+        let toggle_label = if self.show_sidebar { " [Files] " } else { " [Files+] " };
+        let toggle_len = toggle_label.chars().count() as u16;
+        let max_tab_bar = cols.saturating_sub(toggle_len + 4);
 
-        for i in 0..self.tabs.len() {
+        let mut start_tab = 0;
+        while start_tab < self.active_tab {
+            let needed: u16 = (start_tab..=self.active_tab)
+                .map(|idx| {
+                    let dirty = if self.tabs[idx].needs_save_prompt() { 1 } else { 0 };
+                    (self.tabs[idx].title.chars().count() + dirty + 5) as u16
+                })
+                .sum();
+            if needed <= max_tab_bar {
+                break;
+            }
+            start_tab += 1;
+        }
+
+        for i in start_tab..self.tabs.len() {
             let is_active = i == self.active_tab;
-            let dirty = if self.tabs[i].modified { "*" } else { "" };
+            let dirty = if self.tabs[i].needs_save_prompt() { "*" } else { "" };
             let label = format!(" {}{} ", self.tabs[i].title, dirty);
             let close_btn = "x ";
-            let total_len = (label.chars().count() + close_btn.chars().count()) as u16;
+            let total_len = (label.chars().count() + close_btn.chars().count() + 1) as u16;
 
             if col_cursor + total_len > max_tab_bar {
                 break;
@@ -558,16 +687,14 @@ impl App {
             if is_active {
                 queue!(
                     stdout,
-                    SetBackgroundColor(Color::Blue),
-                    SetForegroundColor(Color::White),
+                    SetAttribute(Attribute::Reset),
                     SetAttribute(Attribute::Bold)
                 )?;
             } else {
                 queue!(
                     stdout,
                     SetAttribute(Attribute::Reset),
-                    SetBackgroundColor(Color::Black),
-                    SetForegroundColor(Color::Grey)
+                    SetAttribute(Attribute::Reverse)
                 )?;
             }
 
@@ -586,44 +713,40 @@ impl App {
             queue!(
                 stdout,
                 SetAttribute(Attribute::Reset),
-                SetBackgroundColor(Color::DarkGrey),
-                SetForegroundColor(Color::White)
+                SetAttribute(Attribute::Reverse),
+                Print("│")
             )?;
 
             col_cursor = close_end + 1;
-            if col_cursor < max_tab_bar {
-                queue!(stdout, Print(" "))?;
-            }
         }
 
-        if col_cursor + 3 <= max_tab_bar {
+        if col_cursor + 3 <= cols.saturating_sub(toggle_len) {
             queue!(
                 stdout,
-                SetBackgroundColor(Color::DarkGrey),
-                SetForegroundColor(Color::White),
+                SetAttribute(Attribute::Reset),
+                SetAttribute(Attribute::Reverse),
                 Print(" + ")
             )?;
             self.tab_hitboxes
                 .push((col_cursor, col_cursor + 3, TabAction::New));
         }
 
-        let toggle_label = if self.show_sidebar { " [Files] " } else { " [Files+] " };
-        let toggle_len = toggle_label.chars().count() as u16;
         if cols > toggle_len {
             let toggle_start = cols - toggle_len;
             queue!(
                 stdout,
                 MoveTo(toggle_start, 0),
-                SetBackgroundColor(Color::Blue),
-                SetForegroundColor(Color::White),
+                SetAttribute(Attribute::Reset),
+                SetAttribute(Attribute::Reverse),
+                SetAttribute(Attribute::Bold),
                 Print(toggle_label)
             )?;
             self.tab_hitboxes
                 .push((toggle_start, cols, TabAction::ToggleSidebar));
         }
-        queue!(stdout, ResetColor)?;
+        queue!(stdout, ResetColor, SetAttribute(Attribute::Reset))?;
 
-        // 2. Editor Body (with Mouse Highlight Rendering) + Right File Explorer
+        // 2. Editor Body + Right File Explorer
         let tab = &self.tabs[self.active_tab];
         let selection = tab.selection_range();
         let sidebar_inner = (sidebar_width as usize).saturating_sub(1);
@@ -634,20 +757,20 @@ impl App {
 
             let line_idx = tab.scroll_row + r;
             if line_idx < tab.lines.len() {
-                let gutter_fg = if line_idx == tab.cursor_row {
-                    Color::White
-                } else {
-                    Color::DarkGrey
-                };
+                if line_idx == tab.cursor_row {
+                    queue!(stdout, SetAttribute(Attribute::Bold))?;
+                } else if self.use_color {
+                    queue!(stdout, SetForegroundColor(Color::DarkGrey))?;
+                }
                 queue!(
                     stdout,
-                    SetForegroundColor(gutter_fg),
                     Print(format!("{:>4} ", line_idx + 1)),
-                    ResetColor
+                    ResetColor,
+                    SetAttribute(Attribute::Reset)
                 )?;
 
-                let line_chars: Vec<char> = tab.lines[line_idx].chars().collect();
-                let line_len = line_chars.len();
+                let line_str = &tab.lines[line_idx];
+                let line_len = line_str.chars().count();
 
                 let line_sel = selection.and_then(|(start, end)| {
                     if line_idx < start.row || line_idx > end.row {
@@ -664,38 +787,62 @@ impl App {
                 });
 
                 let mut in_highlight = false;
-                for vis_col in 0..text_cols {
-                    let char_idx = tab.scroll_col + vis_col;
+                let mut vcol = 0usize;
+                let mut printed_cols = 0usize;
+
+                for (char_idx, ch) in line_str.chars().enumerate() {
+                    let w = char_display_width(ch, vcol);
                     let is_highlighted = line_sel
                         .map(|(s, e)| char_idx >= s && char_idx < e)
                         .unwrap_or(false);
 
+                    for offset in 0..w {
+                        let cell_vcol = vcol + offset;
+                        if cell_vcol >= tab.scroll_col && printed_cols < text_cols {
+                            if is_highlighted && !in_highlight {
+                                queue!(stdout, SetAttribute(Attribute::Reverse))?;
+                                in_highlight = true;
+                            } else if !is_highlighted && in_highlight {
+                                queue!(stdout, SetAttribute(Attribute::Reset))?;
+                                in_highlight = false;
+                            }
+
+                            let display_ch = if ch == '\t' { ' ' } else { ch };
+                            queue!(stdout, Print(display_ch))?;
+                            printed_cols += 1;
+                        }
+                    }
+                    vcol += w;
+                }
+
+                while printed_cols < text_cols {
+                    let cell_vcol = tab.scroll_col + printed_cols;
+                    let is_highlighted = cell_vcol == vcol
+                        && line_sel
+                            .map(|(s, e)| line_len >= s && line_len < e)
+                            .unwrap_or(false);
+
                     if is_highlighted && !in_highlight {
-                        queue!(
-                            stdout,
-                            SetBackgroundColor(Color::Cyan),
-                            SetForegroundColor(Color::Black)
-                        )?;
+                        queue!(stdout, SetAttribute(Attribute::Reverse))?;
                         in_highlight = true;
                     } else if !is_highlighted && in_highlight {
-                        queue!(stdout, ResetColor)?;
+                        queue!(stdout, SetAttribute(Attribute::Reset))?;
                         in_highlight = false;
                     }
 
-                    let ch = if char_idx < line_len {
-                        line_chars[char_idx]
-                    } else {
-                        ' '
-                    };
-                    queue!(stdout, Print(ch))?;
+                    queue!(stdout, Print(' '))?;
+                    printed_cols += 1;
                 }
+
                 if in_highlight {
-                    queue!(stdout, ResetColor)?;
+                    queue!(stdout, SetAttribute(Attribute::Reset))?;
                 }
             } else {
+                if self.use_color {
+                    queue!(stdout, SetForegroundColor(Color::DarkGrey))?;
+                }
                 queue!(
                     stdout,
-                    SetForegroundColor(Color::DarkGrey),
                     Print("   ~ "),
                     ResetColor,
                     Print(" ".repeat(text_cols))
@@ -704,18 +851,13 @@ impl App {
 
             // Right-Hand File Explorer Menu
             if sidebar_width > 0 {
-                queue!(
-                    stdout,
-                    SetForegroundColor(Color::DarkGrey),
-                    Print("│"),
-                    ResetColor
-                )?;
+                queue!(stdout, Print("│"))?;
 
                 if r == 0 {
                     let root_tag = if self.use_home { "~" } else { "." };
-                    let hidden_tag = if self.show_hidden { ".*" } else { "" };
+                    let hidden_tag = if self.show_hidden { "hidden " } else { "" };
                     let header = format!(
-                        " FILES ({}) {} [{}/{}]",
+                        " FILES ({}) {}[{}/{}]",
                         root_tag,
                         hidden_tag,
                         if self.visible_nodes.is_empty() {
@@ -728,10 +870,10 @@ impl App {
                     let clipped = fit_width(&header, sidebar_inner);
                     queue!(
                         stdout,
-                        SetBackgroundColor(Color::DarkGrey),
-                        SetForegroundColor(Color::White),
+                        SetAttribute(Attribute::Reverse),
+                        SetAttribute(Attribute::Bold),
                         Print(clipped),
-                        ResetColor
+                        SetAttribute(Attribute::Reset)
                     )?;
                 } else {
                     let node_idx = self.tree_scroll + (r - 1);
@@ -754,19 +896,22 @@ impl App {
                             && self.tabs[self.active_tab].path.as_deref() == Some(node.path.as_path());
 
                         if node.is_dir {
+                            if self.use_color {
+                                queue!(stdout, SetForegroundColor(Color::Cyan))?;
+                            }
                             queue!(
                                 stdout,
-                                SetForegroundColor(Color::Cyan),
+                                SetAttribute(Attribute::Bold),
                                 Print(clipped),
-                                ResetColor
+                                ResetColor,
+                                SetAttribute(Attribute::Reset)
                             )?;
                         } else if is_open_file {
                             queue!(
                                 stdout,
-                                SetBackgroundColor(Color::Blue),
-                                SetForegroundColor(Color::White),
+                                SetAttribute(Attribute::Reverse),
                                 Print(clipped),
-                                ResetColor
+                                SetAttribute(Attribute::Reset)
                             )?;
                         } else {
                             queue!(stdout, Print(clipped))?;
@@ -785,7 +930,7 @@ impl App {
             None => String::new(),
         };
         let right_info = format!(
-            "Ln {}, Col {}{} | Ctrl+C Copy | Ctrl+V Paste | Ctrl+A All ",
+            "Ln {}, Col {}{} | Ctrl+S Save | Ctrl+Q Quit ",
             tab.cursor_row + 1,
             tab.cursor_col + 1,
             sel_badge
@@ -796,17 +941,132 @@ impl App {
         queue!(
             stdout,
             MoveTo(0, rows - 1),
-            SetBackgroundColor(Color::Blue),
-            SetForegroundColor(Color::White),
+            SetAttribute(Attribute::Reverse),
             Print(format!(" {}{}", left_status, right_info)),
+            SetAttribute(Attribute::Reset),
             ResetColor
         )?;
 
-        if tab.cursor_row >= tab.scroll_row && tab.cursor_col >= tab.scroll_col {
-            let cursor_screen_row = (tab.cursor_row - tab.scroll_row + 1) as u16;
-            let cursor_screen_col = (tab.cursor_col - tab.scroll_col + 5) as u16;
-            if cursor_screen_row < rows - 1 && cursor_screen_col < editor_width {
-                queue!(stdout, MoveTo(cursor_screen_col, cursor_screen_row), Show)?;
+        // 4. Unsaved Changes Confirmation Modal (if active)
+        self.modal_hitboxes.clear();
+        if let Some(action) = self.confirm_action {
+            if cols >= 44 && rows >= 9 {
+                let (line1, line2) = match action {
+                    ConfirmAction::CloseTab(idx) => {
+                        let name = self
+                            .tabs
+                            .get(idx)
+                            .map(|t| t.title.as_str())
+                            .unwrap_or("file");
+                        (
+                            format!("Save changes to \"{}\" before closing?", name),
+                            String::from("Your progress may be lost."),
+                        )
+                    }
+                    ConfirmAction::Quit => {
+                        let dirty: Vec<&Tab> = self
+                            .tabs
+                            .iter()
+                            .filter(|t| t.needs_save_prompt())
+                            .collect();
+                        let l1 = if dirty.len() == 1 {
+                            format!("Save changes to \"{}\" before exiting?", dirty[0].title)
+                        } else {
+                            format!("Save changes to {} unsaved tabs before exiting?", dirty.len())
+                        };
+                        (l1, String::from("Your progress may be lost."))
+                    }
+                };
+
+                let box_w = (cols.saturating_sub(4)).min(64) as usize;
+                let inner_w = box_w - 2;
+                let left = ((cols as usize - box_w) / 2) as u16;
+                let top = ((rows as usize - 7) / 2) as u16;
+
+                let header = " Unsaved Changes ";
+                let dash_total = inner_w.saturating_sub(header.chars().count());
+                let dash_left = dash_total / 2;
+                let dash_right = dash_total - dash_left;
+
+                let top_border = format!(
+                    "┌{}{}{}┐",
+                    "─".repeat(dash_left),
+                    header,
+                    "─".repeat(dash_right)
+                );
+                let empty_row = format!("│{}│", " ".repeat(inner_w));
+                let row_l1 = format!("│{}│", center_text(&line1, inner_w));
+                let row_l2 = format!("│{}│", center_text(&line2, inner_w));
+
+                let btn_save = "[Y] Save";
+                let btn_discard = "[N] Don't Save";
+                let btn_cancel = "[Esc] Cancel";
+                let btn_bar = format!("{}   {}   {}", btn_save, btn_discard, btn_cancel);
+                let row_btns = format!("│{}│", center_text(&btn_bar, inner_w));
+                let bot_border = format!("└{}┘", "─".repeat(inner_w));
+
+                let btn_row_y = top + 5;
+                let bar_len = btn_bar.chars().count();
+                let bar_left_pad = inner_w.saturating_sub(bar_len) / 2;
+                let inner_start = left + 1;
+                let inner_end = left + 1 + inner_w as u16;
+
+                let save_start = inner_start + bar_left_pad as u16;
+                let save_end = save_start + btn_save.chars().count() as u16;
+                let discard_start = save_end + 3;
+                let discard_end = discard_start + btn_discard.chars().count() as u16;
+                let cancel_start = discard_end + 3;
+                let cancel_end = cancel_start + btn_cancel.chars().count() as u16;
+
+                self.modal_hitboxes.push((
+                    btn_row_y,
+                    save_start.min(inner_end),
+                    save_end.min(inner_end),
+                    ConfirmChoice::Save,
+                ));
+                self.modal_hitboxes.push((
+                    btn_row_y,
+                    discard_start.min(inner_end),
+                    discard_end.min(inner_end),
+                    ConfirmChoice::Discard,
+                ));
+                self.modal_hitboxes.push((
+                    btn_row_y,
+                    cancel_start.min(inner_end),
+                    cancel_end.min(inner_end),
+                    ConfirmChoice::Cancel,
+                ));
+
+                queue!(
+                    stdout,
+                    SetAttribute(Attribute::Reverse),
+                    SetAttribute(Attribute::Bold),
+                    MoveTo(left, top),
+                    Print(top_border),
+                    MoveTo(left, top + 1),
+                    Print(&empty_row),
+                    MoveTo(left, top + 2),
+                    Print(row_l1),
+                    MoveTo(left, top + 3),
+                    Print(row_l2),
+                    MoveTo(left, top + 4),
+                    Print(&empty_row),
+                    MoveTo(left, btn_row_y),
+                    Print(row_btns),
+                    MoveTo(left, top + 6),
+                    Print(bot_border),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor
+                )?;
+            }
+        } else {
+            let cursor_vcol = logical_to_visual_col(&tab.lines[tab.cursor_row], tab.cursor_col);
+            if tab.cursor_row >= tab.scroll_row && cursor_vcol >= tab.scroll_col {
+                let cursor_screen_row = (tab.cursor_row - tab.scroll_row + 1) as u16;
+                let cursor_screen_col = (cursor_vcol - tab.scroll_col + 5) as u16;
+                if cursor_screen_row < rows - 1 && cursor_screen_col < editor_width {
+                    queue!(stdout, MoveTo(cursor_screen_col, cursor_screen_row), Show)?;
+                }
             }
         }
 
@@ -814,9 +1074,25 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent, cols: u16, rows: u16) {
+        if self.confirm_action.is_some() {
+            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                let clicked = self
+                    .modal_hitboxes
+                    .iter()
+                    .find(|(r, start, end, _)| {
+                        mouse.row == *r && mouse.column >= *start && mouse.column < *end
+                    })
+                    .map(|(_, _, _, choice)| *choice);
+
+                if let Some(choice) = clicked {
+                    let _ = self.resolve_confirm(choice);
+                }
+            }
+            return;
+        }
+
         let (editor_width, sidebar_width, body_rows, _) = self.layout(cols, rows);
 
-        // Handle active mouse drag highlighting anywhere across the screen
         if self.is_selecting {
             match mouse.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
@@ -851,7 +1127,6 @@ impl App {
             return;
         }
 
-        // Top Tab Bar Clicks
         if mouse.row == 0 {
             if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                 let clicked_action = self
@@ -867,7 +1142,7 @@ impl App {
                             self.status = format!("Tab: {}", self.tabs[idx].title);
                         }
                         TabAction::Close(idx) => {
-                            self.close_tab(idx);
+                            self.request_close_tab(idx);
                         }
                         TabAction::New => {
                             self.tabs.push(Tab::blank(self.untitled_counter));
@@ -883,7 +1158,6 @@ impl App {
             return;
         }
 
-        // Right File Explorer Menu Interaction
         if sidebar_width > 0 && mouse.column >= editor_width && mouse.row < rows - 1 {
             let list_rows = body_rows.saturating_sub(1);
             match mouse.kind {
@@ -921,7 +1195,6 @@ impl App {
             return;
         }
 
-        // Main Editor Area Interaction (Scroll + Click & Drag Highlight)
         if mouse.column < editor_width && mouse.row >= 1 && mouse.row < rows - 1 {
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
@@ -951,10 +1224,25 @@ impl App {
             return true;
         }
 
+        if self.confirm_action.is_some() {
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.resolve_confirm(ConfirmChoice::Save)
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.resolve_confirm(ConfirmChoice::Discard)
+                }
+                KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('C') => {
+                    self.resolve_confirm(ConfirmChoice::Cancel)
+                }
+                _ => true,
+            };
+        }
+
         let body_rows = rows.saturating_sub(2) as usize;
 
         match (key.code, key.modifiers) {
-            (KeyCode::Char('q'), KeyModifiers::CONTROL) => return false,
+            (KeyCode::Char('q'), KeyModifiers::CONTROL) => return self.request_quit(),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 if let Some(selected) = self.tabs[self.active_tab].selected_text() {
                     let count = selected.chars().count();
@@ -999,19 +1287,24 @@ impl App {
                 self.show_sidebar = !self.show_sidebar;
                 return true;
             }
-            (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+            (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
                 self.tabs.push(Tab::blank(self.untitled_counter));
                 self.untitled_counter += 1;
                 self.active_tab = self.tabs.len() - 1;
                 return true;
             }
             (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
-                self.close_tab(self.active_tab);
+                self.request_close_tab(self.active_tab);
                 return true;
             }
             (KeyCode::Char('h'), KeyModifiers::CONTROL) => {
                 self.show_hidden = !self.show_hidden;
                 self.rebuild_tree();
+                self.status = if self.show_hidden {
+                    String::from("Hidden files: shown")
+                } else {
+                    String::from("Hidden files: hidden")
+                };
                 return true;
             }
             _ => {}
@@ -1170,6 +1463,36 @@ impl App {
     }
 }
 
+fn char_display_width(ch: char, visual_col: usize) -> usize {
+    if ch == '\t' {
+        TAB_WIDTH - (visual_col % TAB_WIDTH)
+    } else if ch.is_control() {
+        0
+    } else {
+        1
+    }
+}
+
+fn logical_to_visual_col(line: &str, logical_col: usize) -> usize {
+    let mut vcol = 0;
+    for ch in line.chars().take(logical_col) {
+        vcol += char_display_width(ch, vcol);
+    }
+    vcol
+}
+
+fn visual_to_logical_col(line: &str, target_vcol: usize) -> usize {
+    let mut vcol = 0;
+    for (idx, ch) in line.chars().enumerate() {
+        let w = char_display_width(ch, vcol);
+        if target_vcol < vcol + w {
+            return idx;
+        }
+        vcol += w;
+    }
+    line.chars().count()
+}
+
 fn write_linux_cli_clipboard(text: &str) -> bool {
     for (cmd, args) in [("wl-copy", &[][..]), ("xclip", &["-selection", "clipboard"][..])] {
         if let Ok(mut child) = Command::new(cmd)
@@ -1217,6 +1540,15 @@ fn fit_width(s: &str, width: usize) -> String {
     let clipped: String = s.chars().take(width).collect();
     let pad = width.saturating_sub(clipped.chars().count());
     format!("{}{}", clipped, " ".repeat(pad))
+}
+
+fn center_text(s: &str, width: usize) -> String {
+    let clipped: String = s.chars().take(width).collect();
+    let len = clipped.chars().count();
+    let total_pad = width.saturating_sub(len);
+    let left_pad = total_pad / 2;
+    let right_pad = total_pad - left_pad;
+    format!("{}{}{}", " ".repeat(left_pad), clipped, " ".repeat(right_pad))
 }
 
 fn main() -> io::Result<()> {
