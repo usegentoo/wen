@@ -72,7 +72,7 @@ Launch the editor from any directory:
 | `Ctrl+C` | Copy highlighted text |
 | `Ctrl+V` | Paste from clipboard (replaces selection if active) |
 | `Ctrl+A` | Highlight and copy all text in current tab |
-| `Ctrl+N` | Open a new blank tab |
+| `Ctrl+T` | Open a new blank tab |
 | `Ctrl+W` | Close current tab |
 | `Ctrl+B` | Toggle right file explorer sidebar |
 | `Ctrl+H` | Toggle hidden dotfiles in file explorer |
